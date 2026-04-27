@@ -1,0 +1,302 @@
+# toboggan-release.yml
+#
+# TobogganLabs release workflow for op-fast
+#
+# PURPOSE
+#   Builds and publishes ONLY the macOS ARM (aarch64-apple-darwin) binary to a
+#   GitHub Release.  No other platforms, no Homebrew formula, no shell installers.
+#
+# SUPPLY CHAIN INTEGRITY
+#   - Does NOT use curl-pipe-sh to install build tools; relies on the Rust
+#     toolchain pre-installed on the macos-14 (Apple Silicon) GitHub Actions runner.
+#   - All third-party GitHub Actions are pinned to an immutable commit SHA
+#     (the human-readable tag alias is shown in the inline comment).
+#   - A dedicated security-audit job runs before the build and emits GitHub
+#     workflow warnings for common supply-chain and secret-handling risk patterns.
+#     The audit is informational: it never fails the pipeline, only annotates it.
+#
+# UPSTREAM COMPATIBILITY
+#   This file is intentionally named differently from the upstream release.yml so
+#   that it survives future upstream merges without conflict, keeping the project
+#   updatable from cometkim/op-fast.
+#
+#   ACTION REQUIRED — disable the upstream workflow to prevent duplicate releases:
+#     gh workflow disable release.yml
+#   or via GitHub → Settings → Actions → Manage workflows.
+
+name: Toboggan Release (macOS ARM)
+
+permissions:
+  contents: write
+
+on:
+  pull_request:
+  push:
+    tags:
+      - '**[0-9]+.[0-9]+.[0-9]+*'
+
+jobs:
+
+  # ─── Security Audit ──────────────────────────────────────────────────────────
+  # Emits GitHub workflow warnings for supply-chain and secret-handling risks.
+  # This job is informational: it never blocks the pipeline, only annotates it.
+  security-audit:
+    name: Security Audit
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # ── 1. Untrusted curl-pipe-sh installer patterns ──────────────────────────
+      # The upstream release.yml installs cargo-dist via:
+      #   curl ... | sh
+      # This executes a remote script without integrity verification and is a
+      # known supply-chain attack vector.  Flag all occurrences so reviewers know
+      # they exist before a release is cut.
+      - name: Warn — curl-pipe-sh installer patterns in workflow files
+        run: |
+          echo "::group::Scanning for curl-pipe-sh patterns"
+          if grep -rn --include="*.yml" --include="*.yaml" --include="*.sh" \
+               -E 'curl[^|]+\|[[:space:]]*(ba)?sh' .; then
+            echo "::warning::curl-pipe-sh installer pattern detected in one or more" \
+              "workflow/script files.  These execute remote code without checksum" \
+              "verification and are a supply-chain risk.  Pin to an immutable" \
+              "release asset with a verified SHA-256 checksum, or replace with an" \
+              "official GitHub Action instead."
+          else
+            echo "OK — no curl-pipe-sh patterns found."
+          fi
+          echo "::endgroup::"
+
+      # ── 2. Non-crates.io dependency sources (Cargo.toml) ─────────────────────
+      # Dependencies sourced from git repositories or private registries bypass
+      # crates.io's publication vetting.  Warn when any are present.
+      - name: Warn — non-crates.io dependency sources in Cargo.toml
+        run: |
+          echo "::group::Checking Cargo.toml for git / path / registry overrides"
+          if grep -n -E '^\s*(git|path|registry)\s*=' Cargo.toml; then
+            echo "::warning file=Cargo.toml::Non-crates.io dependency source detected" \
+              "(git / path / registry key).  These sources bypass the crates.io" \
+              "publication process. Manually verify the integrity of each package" \
+              "before shipping a release."
+          else
+            echo "OK — all dependencies in Cargo.toml resolve to crates.io."
+          fi
+          echo "::endgroup::"
+
+      # ── 3. Git-sourced packages in Cargo.lock ─────────────────────────────────
+      # A git source in Cargo.lock pins a mutable git ref, not an immutable
+      # release, making reproducible builds impossible and enabling commit-push
+      # attacks.
+      - name: Warn — git-sourced packages in Cargo.lock
+        run: |
+          echo "::group::Checking Cargo.lock for git sources"
+          if grep -n 'source = "git+' Cargo.lock; then
+            echo "::warning file=Cargo.lock::Cargo.lock contains one or more" \
+              "git-sourced dependencies.  These reference mutable git history" \
+              "rather than an immutable crate release.  Prefer published crates" \
+              "pinned to a specific version."
+          else
+            echo "OK — no git-sourced packages found in Cargo.lock."
+          fi
+          echo "::endgroup::"
+
+      # ── 4. Suspicious secret-handling patterns in source code ─────────────────
+      # op-fast is on the critical path of secret access: it caches 1Password
+      # secret *values* in the OS keyring and a local LMDB database.  The
+      # following checks look for patterns that could accidentally (or
+      # maliciously) expose those values.
+      - name: Warn — suspicious secret-handling in src/
+        run: |
+          WARNINGS=0
+
+          # 4a. Secret values appearing in log / print statements
+          # store.rs:83 intentionally logs the *reference* and *TTL* — that is
+          # acceptable.  Flag any statement that interpolates a variable named
+          # "value", "secret", or "password" into a log macro.
+          echo "::group::Checking for secret values in log/print statements"
+          if grep -rn --include="*.rs" -E \
+               '(log::|println!|eprintln!|print!)\s*\([^)]*\b(value|secret|password)\b' \
+               src/; then
+            echo "::warning::Possible secret value interpolated into a log or print" \
+              "statement.  Verify that only secret *references* (op:// URIs) are" \
+              "ever logged, never the resolved plaintext values."
+            WARNINGS=$((WARNINGS + 1))
+          else
+            echo "OK — no obvious secret-value logging found."
+          fi
+          echo "::endgroup::"
+
+          # 4b. File-write operations outside the expected cache DB
+          # The only legitimate file writes are inside src/store/db.rs (LMDB).
+          # A write_all or File::create call elsewhere warrants inspection.
+          echo "::group::Checking for unexpected file-write operations"
+          UNEXPECTED=$(grep -rn --include="*.rs" -E \
+            'write_all|std::fs::write|File::create' \
+            src/ | grep -v 'src/store/db\.rs' || true)
+          if [ -n "$UNEXPECTED" ]; then
+            echo "$UNEXPECTED"
+            echo "::warning::File-write operation detected outside src/store/db.rs." \
+              "Confirm that secret values are not persisted to unintended paths."
+            WARNINGS=$((WARNINGS + 1))
+          else
+            echo "OK — file writes confined to src/store/db.rs."
+          fi
+          echo "::endgroup::"
+
+          # 4c. Outbound network / socket usage
+          # op-fast delegates all network I/O to the real 'op' CLI subprocess.
+          # Any direct use of an HTTP client or raw socket in the Rust source is
+          # unexpected and could exfiltrate cached secrets.
+          echo "::group::Checking for HTTP / socket client usage"
+          if grep -rn --include="*.rs" -E \
+               '\b(reqwest|ureq|hyper|surf|attohttpc|isahc|TcpStream|UdpSocket|UnixStream)\b' \
+               src/; then
+            echo "::warning::HTTP client or raw socket usage detected in src/." \
+              "op-fast should delegate all network I/O to the 'op' subprocess." \
+              "Verify that no secret values are transmitted over the network."
+            WARNINGS=$((WARNINGS + 1))
+          else
+            echo "OK — no direct HTTP/socket client usage found."
+          fi
+          echo "::endgroup::"
+
+          # 4d. Hardcoded credentials
+          # Secret values must always come from the OS keyring or the 1Password
+          # CLI — never be hardcoded in source.
+          echo "::group::Checking for hardcoded credential patterns"
+          if grep -rn --include="*.rs" -E \
+               '\b(password|passwd|secret|api_key|apikey|token|private_key)\s*=\s*"[^"]+"' \
+               src/; then
+            echo "::warning::Potential hardcoded credential detected in src/." \
+              "All secret values must be fetched at runtime from the OS keyring" \
+              "or the 1Password CLI, never embedded in source code."
+            WARNINGS=$((WARNINGS + 1))
+          else
+            echo "OK — no hardcoded credential patterns found."
+          fi
+          echo "::endgroup::"
+
+          # Summary
+          if [ "$WARNINGS" -eq 0 ]; then
+            echo "Security audit passed — no suspicious patterns detected."
+          else
+            echo "::warning::Security audit completed with $WARNINGS warning(s)." \
+              "Review the annotations above before publishing this release."
+          fi
+
+  # ─── Build macOS ARM binary ───────────────────────────────────────────────────
+  build:
+    name: Build (aarch64-apple-darwin)
+    needs: security-audit
+    # macos-14 runners are Apple Silicon (M1) — this is a native build,
+    # no cross-compilation toolchain required.
+    runs-on: macos-14
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - name: Checkout source
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      # Use the Rust toolchain pre-installed on the runner via rustup.
+      # This avoids executing any remote install scripts (no curl-pipe-sh).
+      - name: Install Rust stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          echo "--- toolchain versions ---"
+          rustc --version
+          cargo --version
+
+      # Use the 'dist' profile defined in Cargo.toml (inherits release + thin LTO).
+      - name: Build release binary
+        run: cargo build --profile dist --target "$TARGET"
+
+      - name: Package binary and generate SHA-256 checksum
+        run: |
+          BINARY=op-fast
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          ARCHIVE="${BINARY}-${VERSION}-${TARGET}.tar.gz"
+
+          cd "target/${TARGET}/dist"
+          tar -czf "${GITHUB_WORKSPACE}/${ARCHIVE}" "${BINARY}"
+          cd "${GITHUB_WORKSPACE}"
+          shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          cat "${ARCHIVE}.sha256"
+
+          # Expose filename to subsequent steps via GITHUB_ENV
+          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - name: Upload build artifact
+        # actions/upload-artifact v4.6.1
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08
+        with:
+          name: macos-arm-release
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  # ─── Create GitHub Release ────────────────────────────────────────────────────
+  # Publishes ONLY the macOS ARM binary — no Linux, no x86, no Homebrew formula.
+  release:
+    name: Create GitHub Release
+    needs: build
+    # Only run on a real tag push, never on PRs or branch pushes.
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TARGET: aarch64-apple-darwin
+    steps:
+      - name: Checkout source
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Download macOS ARM artifact
+        # actions/download-artifact v4.2.1
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e
+        with:
+          name: macos-arm-release
+          path: artifacts/
+
+      - name: Verify checksum before publishing
+        run: |
+          cd artifacts/
+          shasum -a 256 -c *.sha256
+          echo "Checksum verified."
+
+      - name: Create GitHub Release (macOS ARM only)
+        run: |
+          TAG="${{ github.ref_name }}"
+          NOTES=$(cat <<EOF
+          TobogganLabs release of **op-fast ${TAG}** for macOS ARM (aarch64-apple-darwin).
+
+          > Built and verified by the [TobogganLabs fork](https://github.com/${{ github.repository }}) of [cometkim/op-fast](https://github.com/cometkim/op-fast).
+          > Only the macOS ARM binary is distributed — no other platforms, no Homebrew formula.
+
+          ### Install
+
+          \`\`\`sh
+          curl -LO "https://github.com/${{ github.repository }}/releases/download/${TAG}/op-fast-${TAG}-${TARGET}.tar.gz"
+          curl -LO "https://github.com/${{ github.repository }}/releases/download/${TAG}/op-fast-${TAG}-${TARGET}.tar.gz.sha256"
+          shasum -a 256 -c "op-fast-${TAG}-${TARGET}.tar.gz.sha256"
+          tar -xzf "op-fast-${TAG}-${TARGET}.tar.gz"
+          \`\`\`
+          EOF
+          )
+          gh release create "${TAG}" \
+            --title "op-fast ${TAG} (TobogganLabs — macOS ARM)" \
+            --notes "${NOTES}" \
+            artifacts/*
